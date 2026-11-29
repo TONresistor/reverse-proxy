@@ -667,18 +667,9 @@ func cloneQuery(query *rldp.Query) *rldp.Query {
 
 	switch data := query.Data.(type) {
 	case Request:
-		headers := data.Headers
-		data.ID = bytes.Clone(data.ID)
-		data.Method = strings.Clone(data.Method)
-		data.URL = strings.Clone(data.URL)
-		data.Version = strings.Clone(data.Version)
-		data.Headers = make([]Header, len(headers))
-		for i, header := range headers {
-			data.Headers[i] = Header{
-				Name:  strings.Clone(header.Name),
-				Value: strings.Clone(header.Value),
-			}
-		}
+		cloned.Data = cloneHTTPRequest(data)
+	case pushRequestContext:
+		data.Request = cloneHTTPRequest(data.Request)
 		cloned.Data = data
 	case GetNextPayloadPart:
 		data.ID = bytes.Clone(data.ID)
@@ -686,6 +677,22 @@ func cloneQuery(query *rldp.Query) *rldp.Query {
 	}
 
 	return &cloned
+}
+
+func cloneHTTPRequest(data Request) Request {
+	headers := data.Headers
+	data.ID = bytes.Clone(data.ID)
+	data.Method = strings.Clone(data.Method)
+	data.URL = strings.Clone(data.URL)
+	data.Version = strings.Clone(data.Version)
+	data.Headers = make([]Header, len(headers))
+	for i, header := range headers {
+		data.Headers[i] = Header{
+			Name:  strings.Clone(header.Name),
+			Value: strings.Clone(header.Value),
+		}
+	}
+	return data
 }
 
 func (s *Server) handle(client RLDP, adnlId, addr string) func(transferId []byte, msg *rldp.Query) error {
@@ -710,7 +717,7 @@ func (s *Server) handle(client RLDP, adnlId, addr string) func(transferId []byte
 		var lease *requestLease
 		var continuation *payloadContinuation
 		switch req := query.Data.(type) {
-		case Request:
+		case Request, pushRequestContext:
 			if err := dispatcher.acquire(); err != nil {
 				return err
 			}
@@ -792,10 +799,15 @@ func (s *Server) handleQuery(
 	transferId []byte,
 	query *rldp.Query,
 ) error {
+	var pushCtx context.Context
+	if pushed, ok := query.Data.(pushRequestContext); ok {
+		pushCtx = pushed.ctx
+		query.Data = pushed.Request
+	}
 	switch req := query.Data.(type) {
 	case Request:
 		if req.Method == http.MethodConnect {
-			return s.handleConnect(lease, client, transferId, query, req, adnlId)
+			return s.handleConnect(lease, client, transferId, query, req, adnlId, pushCtx != nil)
 		}
 		uri, err := url.Parse(req.URL)
 		if err != nil {
@@ -818,20 +830,27 @@ func (s *Server) handleQuery(
 		ctx, cancel := context.WithTimeout(context.Background(), s.Timeout)
 		defer cancel()
 
-		reqBody := newDataStreamer()
-		if req.Method == "CONNECT" ||
-			len(headers["Content-Length"]) > 0 ||
-			len(headers["Transfer-Encoding"]) > 0 {
-			// request should have payload, fetch it in parallel and write to stream
+		var reqBody io.ReadCloser
+		hasBody := len(headers["Content-Length"]) > 0 || len(headers["Transfer-Encoding"]) > 0
+		if pushCtx != nil && hasBody {
+			upload, closeUpload, err := client.(*quicClient).startUpload(pushCtx, req.ID)
+			if err != nil {
+				return err
+			}
+			defer closeUpload()
+			reqBody = upload
+		} else if hasBody {
+			body := newDataStreamer()
+			reqBody = body
 			go func() {
-				if fetchErr := s.fetchPayload(ctx, req.ID, client, reqBody); fetchErr != nil {
-					reqBody.Close()
+				if fetchErr := s.fetchPayload(ctx, req.ID, client, body); fetchErr != nil {
+					_ = body.Close()
 					return
 				}
-				reqBody.Finish()
+				body.Finish()
 			}()
 		} else {
-			reqBody.Finish()
+			reqBody = http.NoBody
 		}
 
 		httpReq := &http.Request{

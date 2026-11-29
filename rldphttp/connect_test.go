@@ -63,7 +63,7 @@ func TestConnectUploadHalfClosePreservesResponse(t *testing.T) {
 	id := bytes.Repeat([]byte{1}, 32)
 	req := Request{ID: id, Method: "CONNECT", URL: net.JoinHostPort("example.adnl", port), Version: "HTTP/1.1"}
 	q := &rldp.Query{ID: bytes.Repeat([]byte{2}, 32), MaxAnswerSize: _RLDPMaxAnswerSize, Timeout: uint32(time.Now().Add(5 * time.Second).Unix())}
-	if err = srv.handleConnect(nil, client, nil, q, req, ""); err != nil {
+	if err = srv.handleConnect(nil, client, nil, q, req, "", false); err != nil {
 		t.Fatal(err)
 	}
 	stream := srv.activeRequests.getAndRefresh(payloadKey("", id), time.Now().Add(time.Minute))
@@ -169,7 +169,7 @@ func TestConnectBackendHalfClosePreservesUpload(t *testing.T) {
 	}
 	id := bytes.Repeat([]byte{4}, 32)
 	q := &rldp.Query{ID: bytes.Repeat([]byte{5}, 32), MaxAnswerSize: _RLDPMaxAnswerSize, Timeout: uint32(time.Now().Add(5 * time.Second).Unix())}
-	if err := srv.handleConnect(nil, client, nil, q, Request{ID: id, Method: "CONNECT", URL: "manifesto.ton:443", Version: "HTTP/1.1"}, ""); err != nil {
+	if err := srv.handleConnect(nil, client, nil, q, Request{ID: id, Method: "CONNECT", URL: "manifesto.ton:443", Version: "HTTP/1.1"}, "", false); err != nil {
 		t.Fatal(err)
 	}
 	<-client.entered
@@ -223,7 +223,7 @@ func TestConnectCancellationStopsUpload(t *testing.T) {
 	srv.ConnectDialContext = func(context.Context, string) (net.Conn, error) { return conn, nil }
 	id := bytes.Repeat([]byte{6}, 32)
 	q := &rldp.Query{ID: id, MaxAnswerSize: _RLDPMaxAnswerSize, Timeout: uint32(time.Now().Add(5 * time.Second).Unix())}
-	if err := srv.handleConnect(nil, client, nil, q, Request{ID: id, Method: "CONNECT", URL: "manifesto.ton:443", Version: "HTTP/1.1"}, ""); err != nil {
+	if err := srv.handleConnect(nil, client, nil, q, Request{ID: id, Method: "CONNECT", URL: "manifesto.ton:443", Version: "HTTP/1.1"}, "", false); err != nil {
 		t.Fatal(err)
 	}
 	<-client.entered

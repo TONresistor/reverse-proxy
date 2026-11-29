@@ -46,7 +46,7 @@ func DialConnectTo(originHost string, allowedPorts ...uint16) func(context.Conte
 	}
 }
 
-func (s *Server) handleConnect(lease *requestLease, client RLDP, transferID []byte, q *rldp.Query, req Request, peerID string) error {
+func (s *Server) handleConnect(lease *requestLease, client RLDP, transferID []byte, q *rldp.Query, req Request, peerID string, pushed bool) error {
 	if s.ConnectDialContext == nil {
 		return sendHTTPErrorResponse(client, q, transferID, req.Version, 405)
 	}
@@ -77,6 +77,16 @@ func (s *Server) handleConnect(lease *requestLease, client RLDP, transferID []by
 		return err
 	}
 	context.AfterFunc(ctx, func() { _ = conn.Close() })
+	var uploadReader io.Reader
+	var closeUpload func()
+	if pushed {
+		reader, cleanup, err := client.(*quicClient).startUpload(ctx, req.ID)
+		if err != nil {
+			duplex.finish()
+			return err
+		}
+		uploadReader, closeUpload = reader, cleanup
+	}
 	answerCtx, stop := context.WithTimeout(ctx, 15*time.Second)
 	err = client.SendAnswer(answerCtx, q.MaxAnswerSize, q.Timeout, q.ID, transferID, Response{Version: "HTTP/1.1", StatusCode: 200, Reason: "Connection Established", NoPayload: false})
 	stop()
@@ -91,10 +101,15 @@ func (s *Server) handleConnect(lease *requestLease, client RLDP, transferID []by
 	}}
 	go func() {
 		// Upload EOF only shuts down TCP writes, preserving a final peer response.
-		if err := s.fetchPayload(ctx, req.ID, client, upload); err != nil {
-			s.activeRequests.deleteIfSame(key, stream)
-			stream.finish()
-			cancel()
+		var err error
+		if pushed {
+			defer closeUpload()
+			_, err = io.Copy(upload, uploadReader)
+		} else {
+			err = s.fetchPayload(ctx, req.ID, client, upload)
+		}
+		if err != nil {
+			duplex.finish()
 			return
 		}
 		if tcp, ok := conn.(interface{ CloseWrite() error }); ok {

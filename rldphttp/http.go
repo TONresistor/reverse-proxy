@@ -4,6 +4,9 @@ import "github.com/xssnick/tonutils-go/tl"
 
 func init() {
 	tl.Register(Request{}, "http.request id:int256 method:string url:string http_version:string headers:(vector http.header) = http.Response")
+	tl.Register(PushRequest{}, "http.pushRequest request:http.request = http.Response")
+	tl.Register(PushPayloadPart{}, "http.pushPayloadPart id:int256 seqno:int data:bytes last:Bool = http.UploadAck")
+	tl.Register(UploadAck{}, "http.uploadAck ready:Bool = http.UploadAck")
 	tl.Register(Response{}, "http.response http_version:string status_code:int reason:string headers:(vector http.header) no_payload:Bool = http.Response")
 	tl.Register(GetNextPayloadPart{}, "http.getNextPayloadPart id:int256 seqno:int max_chunk_size:int = http.PayloadPart")
 	tl.Register(PayloadPart{}, "http.payloadPart data:bytes trailer:(vector http.header) last:Bool = http.PayloadPart")
@@ -18,6 +21,23 @@ type Request struct {
 	URL     string   `tl:"string"`
 	Version string   `tl:"string"`
 	Headers []Header `tl:"vector struct"`
+}
+
+type PushRequest struct {
+	Request Request `tl:"struct"`
+}
+
+const uploadReadySequence int32 = -1
+
+type PushPayloadPart struct {
+	ID    []byte `tl:"int256"`
+	Seqno int32  `tl:"int"`
+	Data  []byte `tl:"bytes"`
+	Last  bool   `tl:"bool"`
+}
+
+type UploadAck struct {
+	Ready bool `tl:"bool"`
 }
 
 type GetNextPayloadPart struct {
@@ -58,4 +78,5 @@ const (
 	CapabilityQUIC         int64 = 2
 	CapabilityQUICEnvelope int64 = 4
 	CapabilityBodyResume   int64 = 8
+	CapabilityPushUpload   int64 = 16
 )

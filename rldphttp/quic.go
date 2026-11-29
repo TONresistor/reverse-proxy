@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"github.com/ton-utils/reverse-proxy/internal/quicwire"
+	"io"
 	"net"
 	"reflect"
 	"strconv"
@@ -34,6 +35,7 @@ type quicClient struct {
 	onQuery      func([]byte, *rldp.Query) error
 	onDisconnect func()
 	pending      map[string]chan quicResult
+	uploads      map[string]*quicUpload
 	queryTimeout time.Duration
 	closed       bool
 	done         chan struct{}
@@ -68,11 +70,16 @@ func (c *quicClient) disconnect() {
 	}
 	c.closed = true
 	clear(c.pending)
+	uploads := c.uploads
+	c.uploads = nil
 	close(c.done)
 	handler := c.onDisconnect
 	c.onQuery = nil
 	c.onDisconnect = nil
 	c.mx.Unlock()
+	for _, upload := range uploads {
+		_ = upload.writer.CloseWithError(quic.ErrPeerClosed)
+	}
 	if handler != nil {
 		handler()
 	}
@@ -115,7 +122,7 @@ func parseQUICHTTP(data []byte) (obj tl.Serializable, err error) {
 		return nil, fmt.Errorf("unexpected trailing QUIC HTTP data")
 	}
 	switch obj.(type) {
-	case Request, GetNextPayloadPart, Response, PayloadPart:
+	case Request, PushRequest, PushPayloadPart, GetNextPayloadPart, Response, PayloadPart, UploadAck:
 		return obj, nil
 	default:
 		return nil, fmt.Errorf("unexpected QUIC HTTP object %T", obj)
@@ -124,7 +131,7 @@ func parseQUICHTTP(data []byte) (obj tl.Serializable, err error) {
 
 func (c *quicClient) DoQuery(ctx context.Context, maxAnswerSize uint64, query, result tl.Serializable) error {
 	switch query.(type) {
-	case Request, *Request, GetNextPayloadPart, *GetNextPayloadPart:
+	case Request, *Request, PushRequest, PushPayloadPart, GetNextPayloadPart, *GetNextPayloadPart:
 	default:
 		return fmt.Errorf("unexpected QUIC HTTP query %T", query)
 	}
@@ -141,7 +148,7 @@ func (c *quicClient) DoQuery(ctx context.Context, maxAnswerSize uint64, query, r
 		return err
 	}
 	switch obj.(type) {
-	case Response, PayloadPart:
+	case Response, PayloadPart, UploadAck:
 	default:
 		return fmt.Errorf("unexpected QUIC HTTP answer %T", obj)
 	}
@@ -164,7 +171,15 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 	if err != nil {
 		return nil, err
 	}
-	switch obj.(type) {
+	switch req := obj.(type) {
+	case PushPayloadPart:
+		ack, err := c.acceptUploadPart(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return tl.Serialize(ack, true)
+	case PushRequest:
+		obj = pushRequestContext{Request: req.Request, ctx: ctx}
 	case Request, GetNextPayloadPart:
 	default:
 		return nil, fmt.Errorf("unexpected QUIC HTTP query %T", obj)
@@ -265,12 +280,12 @@ func (s *Server) capabilitiesFor(offer int64) int64 {
 		return CapabilityRLDP2
 	}
 	if offer&CapabilityQUICEnvelope != 0 && (s.tunneledQUIC || offer&CapabilityQUIC == 0) {
-		return CapabilityRLDP2 | CapabilityQUICEnvelope | (offer & CapabilityBodyResume)
+		return CapabilityRLDP2 | CapabilityQUICEnvelope | (offer & (CapabilityBodyResume | CapabilityPushUpload))
 	}
 	if s.tunneledQUIC {
 		return CapabilityRLDP2
 	}
-	return CapabilityRLDP2 | CapabilityQUIC | (offer & CapabilityBodyResume)
+	return CapabilityRLDP2 | CapabilityQUIC | (offer & (CapabilityBodyResume | CapabilityPushUpload))
 }
 
 func (s *Server) startQUIC(listenAddr string) error {
@@ -368,4 +383,84 @@ func (s *Server) startQUICWithListener(listenAddr string, listen func(string, st
 	s.mx.Unlock()
 	log.Info().Str("address", conn.LocalAddr().String()).Msg("QUIC HTTP listening")
 	return nil
+}
+
+type pushRequestContext struct {
+	Request
+	ctx context.Context
+}
+
+// Uploads belong to the authenticated QUIC peer handling their request.
+type quicUpload struct {
+	writer *io.PipeWriter
+	mx     sync.Mutex
+	next   int32
+	ended  bool
+}
+
+func (c *quicClient) startUpload(ctx context.Context, id []byte) (*io.PipeReader, func(), error) {
+	key := string(id)
+	c.mx.Lock()
+	if c.closed || c.uploads[key] != nil {
+		c.mx.Unlock()
+		return nil, nil, fmt.Errorf("cannot register QUIC upload")
+	}
+	reader, writer := io.Pipe()
+	upload := &quicUpload{writer: writer}
+	if c.uploads == nil {
+		c.uploads = make(map[string]*quicUpload)
+	}
+	c.uploads[key] = upload
+	c.mx.Unlock()
+
+	remove := sync.OnceFunc(func() {
+		c.mx.Lock()
+		delete(c.uploads, key)
+		c.mx.Unlock()
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+	stop := context.AfterFunc(ctx, remove)
+	return reader, func() {
+		stop()
+		remove()
+	}, nil
+}
+
+func (c *quicClient) acceptUploadPart(ctx context.Context, part PushPayloadPart) (UploadAck, error) {
+	if part.Seqno < uploadReadySequence || len(part.Data) > _ChunkSize ||
+		(part.Seqno == uploadReadySequence && (len(part.Data) != 0 || part.Last)) ||
+		(part.Seqno >= 0 && len(part.Data) == 0 && !part.Last) {
+		return UploadAck{}, fmt.Errorf("invalid QUIC upload part")
+	}
+	c.mx.Lock()
+	upload := c.uploads[string(part.ID)]
+	c.mx.Unlock()
+	if upload == nil {
+		return UploadAck{}, nil
+	}
+	if part.Seqno == uploadReadySequence {
+		return UploadAck{Ready: true}, nil
+	}
+	if !upload.mx.TryLock() {
+		return UploadAck{}, fmt.Errorf("QUIC upload part already in progress")
+	}
+	defer upload.mx.Unlock()
+	if upload.ended || upload.next != part.Seqno {
+		return UploadAck{}, fmt.Errorf("unexpected QUIC upload sequence %d", part.Seqno)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = upload.writer.CloseWithError(ctx.Err()) })
+	defer stop()
+	if len(part.Data) != 0 {
+		if _, err := upload.writer.Write(part.Data); err != nil {
+			return UploadAck{}, nil
+		}
+	}
+	if part.Last {
+		upload.ended = true
+		_ = upload.writer.Close()
+	} else {
+		upload.next++
+	}
+	return UploadAck{Ready: true}, nil
 }
