@@ -668,7 +668,7 @@ func cloneQuery(query *rldp.Query) *rldp.Query {
 	switch data := query.Data.(type) {
 	case Request:
 		cloned.Data = cloneHTTPRequest(data)
-	case pushRequestContext:
+	case quicPushRequest:
 		data.Request = cloneHTTPRequest(data.Request)
 		cloned.Data = data
 	case GetNextPayloadPart:
@@ -717,7 +717,7 @@ func (s *Server) handle(client RLDP, adnlId, addr string) func(transferId []byte
 		var lease *requestLease
 		var continuation *payloadContinuation
 		switch req := query.Data.(type) {
-		case Request, pushRequestContext:
+		case Request, quicPushRequest:
 			if err := dispatcher.acquire(); err != nil {
 				return err
 			}
@@ -799,15 +799,14 @@ func (s *Server) handleQuery(
 	transferId []byte,
 	query *rldp.Query,
 ) error {
-	var pushCtx context.Context
-	if pushed, ok := query.Data.(pushRequestContext); ok {
-		pushCtx = pushed.ctx
+	pushed, pushUpload := query.Data.(quicPushRequest)
+	if pushUpload {
 		query.Data = pushed.Request
 	}
 	switch req := query.Data.(type) {
 	case Request:
 		if req.Method == http.MethodConnect {
-			return s.handleConnect(lease, client, transferId, query, req, adnlId, pushCtx != nil)
+			return s.handleConnect(lease, client, transferId, query, req, adnlId, pushUpload)
 		}
 		uri, err := url.Parse(req.URL)
 		if err != nil {
@@ -832,8 +831,8 @@ func (s *Server) handleQuery(
 
 		var reqBody io.ReadCloser
 		hasBody := len(headers["Content-Length"]) > 0 || len(headers["Transfer-Encoding"]) > 0
-		if pushCtx != nil && hasBody {
-			upload, closeUpload, err := client.(*quicClient).startUpload(pushCtx, req.ID)
+		if pushUpload && hasBody {
+			upload, closeUpload, err := client.(*quicClient).startUpload(ctx, req.ID)
 			if err != nil {
 				return err
 			}

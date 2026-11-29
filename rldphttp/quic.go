@@ -8,6 +8,7 @@ import (
 	"github.com/ton-utils/reverse-proxy/internal/quicwire"
 	"io"
 	"net"
+	"net/http"
 	"reflect"
 	"strconv"
 	"sync"
@@ -20,6 +21,9 @@ import (
 )
 
 const quicMaxObjectSize = 4 << 20
+
+// Reserve incoming stream slots for upload parts and other queries.
+const quicUploadLimit = 32
 
 func newQUICGateway(key ed25519.PrivateKey) (*quic.Gateway, error) {
 	limits := quic.DefaultLimits()
@@ -36,6 +40,7 @@ type quicClient struct {
 	onDisconnect func()
 	pending      map[string]chan quicResult
 	uploads      map[string]*quicUpload
+	uploadSlots  chan struct{}
 	queryTimeout time.Duration
 	closed       bool
 	done         chan struct{}
@@ -49,7 +54,7 @@ type quicResult struct {
 var _ RLDP = (*quicClient)(nil)
 
 func newQUICClient(peer *quic.Peer, timeout time.Duration) *quicClient {
-	c := &quicClient{peer: peer, pending: make(map[string]chan quicResult), done: make(chan struct{}), queryTimeout: timeout}
+	c := &quicClient{peer: peer, pending: make(map[string]chan quicResult), done: make(chan struct{}), queryTimeout: timeout, uploadSlots: make(chan struct{}, quicUploadLimit)}
 	peer.SetQueryHandler(c.handleQuery)
 	peer.SetDisconnectHandler(func(*quic.Peer) { c.disconnect() })
 	return c
@@ -179,7 +184,18 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 		}
 		return tl.Serialize(ack, true)
 	case PushRequest:
-		obj = pushRequestContext{Request: req.Request, ctx: ctx}
+		if req.Request.Method != http.MethodConnect {
+			select {
+			case c.uploadSlots <- struct{}{}:
+				defer func() { <-c.uploadSlots }()
+			default:
+				return tl.Serialize(Response{
+					Version: "HTTP/1.1", StatusCode: http.StatusServiceUnavailable,
+					Reason: http.StatusText(http.StatusServiceUnavailable), NoPayload: true,
+				}, true)
+			}
+		}
+		obj = quicPushRequest{Request: req.Request}
 	case Request, GetNextPayloadPart:
 	default:
 		return nil, fmt.Errorf("unexpected QUIC HTTP query %T", obj)
@@ -385,10 +401,7 @@ func (s *Server) startQUICWithListener(listenAddr string, listen func(string, st
 	return nil
 }
 
-type pushRequestContext struct {
-	Request
-	ctx context.Context
-}
+type quicPushRequest struct{ Request }
 
 // Uploads belong to the authenticated QUIC peer handling their request.
 type quicUpload struct {
