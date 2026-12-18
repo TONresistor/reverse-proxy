@@ -1,9 +1,9 @@
 package rldphttp
 
 import (
-	"bytes"
+	"container/list"
 	"encoding/hex"
-	"slices"
+	"sync"
 	"time"
 )
 
@@ -17,17 +17,51 @@ type savedPart struct {
 	part      *PayloadPart
 }
 
-func (sh *activeRequestShard) forgetPart(key string) {
-	sh.recent = slices.DeleteFunc(sh.recent, func(p savedPart) bool { return p.key == key })
+// Share the original 64 MiB / 1024 part budget across all streams. A
+// single full-sized QUIC part must not monopolize its registry shard.
+// Always acquire the stream shard before the cache, never the reverse.
+const (
+	replayBytes   = 64 << 20
+	replayEntries = 1024
+)
+
+type replayCache struct {
+	mu    sync.Mutex
+	order list.List // oldest first
+	byKey map[string]*list.Element
+	used  int
 }
 
-func (sh *activeRequestShard) expireParts(now time.Time) {
-	sh.recent = slices.DeleteFunc(sh.recent, func(p savedPart) bool { return !now.Before(p.until) })
+func (c *replayCache) remove(e *list.Element) {
+	p := c.order.Remove(e).(savedPart)
+	delete(c.byKey, p.key)
+	c.used -= len(p.part.Data)
 }
 
-func (sh *activeRequestShard) findPart(key string, req GetNextPayloadPart, now time.Time) *PayloadPart {
-	for _, p := range sh.recent {
-		if p.key == key && p.seq == req.Seqno && p.size == req.MaxChunkSize && now.Before(p.until) {
+func (c *replayCache) forget(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.byKey[key]; e != nil {
+		c.remove(e)
+	}
+}
+
+func (c *replayCache) expire(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, e := range c.byKey {
+		if !now.Before(e.Value.(savedPart).until) {
+			c.remove(e)
+		}
+	}
+}
+
+func (c *replayCache) find(key string, req GetNextPayloadPart, now time.Time) *PayloadPart {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.byKey[key]; e != nil {
+		p := e.Value.(savedPart)
+		if p.seq == req.Seqno && p.size == req.MaxChunkSize && now.Before(p.until) {
 			return p.part
 		}
 	}
@@ -37,24 +71,32 @@ func (sh *activeRequestShard) findPart(key string, req GetNextPayloadPart, now t
 // Store before making the answer visible on the wire. Reading consumes the
 // origin stream even if the sending peer never receives the answer.
 func (r *activeRequestRegistry) rememberPart(key string, req GetNextPayloadPart, stream *payloadStream, part *PayloadPart, ttl time.Duration) {
-	sh := r.shard(key)
 	if len(part.Data) < cap(part.Data) {
-		part.Data = bytes.Clone(part.Data)
+		data := make([]byte, len(part.Data))
+		copy(data, part.Data)
+		part.Data = data
 	}
+	sh := r.shard(key)
 	sh.mx.Lock()
 	defer sh.mx.Unlock()
 	if sh.streams[key] != stream {
 		return
 	}
-	sh.forgetPart(key)
-	// At most 16 entries and 1 MiB of payload per shard (64 MiB total).
-	total := len(part.Data)
-	for _, p := range sh.recent {
-		total += len(p.part.Data)
+	c := &r.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.byKey[key]; e != nil {
+		c.remove(e)
 	}
-	for len(sh.recent) > 0 && (len(sh.recent) >= 16 || total > 1<<20) {
-		total -= len(sh.recent[0].part.Data)
-		sh.recent = slices.Delete(sh.recent, 0, 1)
+	if len(part.Data) > replayBytes {
+		return
 	}
-	sh.recent = append(sh.recent, savedPart{key, req.Seqno, req.MaxChunkSize, time.Now().Add(min(ttl, 30*time.Second)), part})
+	for c.order.Len() >= replayEntries || c.used+len(part.Data) > replayBytes {
+		c.remove(c.order.Front())
+	}
+	if c.byKey == nil {
+		c.byKey = make(map[string]*list.Element)
+	}
+	c.byKey[key] = c.order.PushBack(savedPart{key, req.Seqno, req.MaxChunkSize, time.Now().Add(min(ttl, 30*time.Second)), part})
+	c.used += len(part.Data)
 }

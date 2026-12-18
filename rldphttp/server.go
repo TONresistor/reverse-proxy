@@ -53,6 +53,7 @@ type Server struct {
 }
 
 type writerBuff struct {
+	upload *uploadIdle
 	client RLDP
 
 	server *Server
@@ -169,12 +170,12 @@ func (l *requestLease) release() {
 }
 
 type activeRequestRegistry struct {
+	cache   replayCache
 	replies chan struct{} // bound concurrent sends from the replay cache
 	shards  [activeRequestShardCount]activeRequestShard
 }
 
 type activeRequestShard struct {
-	recent  []savedPart // oldest first
 	mx      sync.RWMutex
 	streams map[string]*payloadStream
 }
@@ -209,7 +210,7 @@ func (r *activeRequestRegistry) shard(key string) *activeRequestShard {
 func (r *activeRequestRegistry) store(key string, stream *payloadStream) *payloadStream {
 	shard := r.shard(key)
 	shard.mx.Lock()
-	shard.forgetPart(key)
+	r.cache.forget(key)
 	previous := shard.streams[key]
 	shard.streams[key] = stream
 	shard.mx.Unlock()
@@ -255,7 +256,7 @@ func (r *activeRequestRegistry) claimContinuation(key string, validTill time.Tim
 			return nil, true
 		}
 		replay = pending.producing
-	} else if part := sh.findPart(key, req, time.Now()); part != nil {
+	} else if part := r.cache.find(key, req, time.Now()); part != nil {
 		replay = &partResult{part: part}
 	}
 	if replay != nil {
@@ -271,7 +272,7 @@ func (r *activeRequestRegistry) claimContinuation(key string, validTill time.Tim
 	}
 	claim := &payloadContinuation{stream: stream, seq: req.Seqno, size: req.MaxChunkSize}
 	if stream.resumable {
-		claim.producing = &partResult{ready: make(chan struct{})}
+		claim.producing = &partResult{upload: stream.upload, ready: make(chan struct{})}
 	}
 	stream.pending.Store(claim)
 	stream.ValidTill = validTill
@@ -299,13 +300,13 @@ func (r *activeRequestRegistry) deleteIfSame(key string, expected *payloadStream
 }
 
 func (r *activeRequestRegistry) expired(now time.Time) []*payloadStream {
+	r.cache.expire(now)
 	var expired []*payloadStream
 	for i := range r.shards {
 		shard := &r.shards[i]
 		shard.mx.Lock()
-		shard.expireParts(now)
 		for key, stream := range shard.streams {
-			if stream.ValidTill.Before(now) {
+			if stream.ValidTill.Before(now) && (stream.upload == nil || !stream.upload.deadline().After(now)) {
 				delete(shard.streams, key)
 				expired = append(expired, stream)
 			}
@@ -320,13 +321,17 @@ func (r *activeRequestRegistry) drain() []*payloadStream {
 	for i := range r.shards {
 		shard := &r.shards[i]
 		shard.mx.Lock()
-		shard.recent = nil
 		for key, stream := range shard.streams {
 			delete(shard.streams, key)
 			streams = append(streams, stream)
 		}
 		shard.mx.Unlock()
 	}
+	r.cache.mu.Lock()
+	r.cache.byKey = nil
+	r.cache.order.Init()
+	r.cache.used = 0
+	r.cache.mu.Unlock()
 	return streams
 }
 
@@ -871,6 +876,7 @@ func (s *Server) handleQuery(
 		stream := newDataStreamer()
 
 		wb := &writerBuff{
+			upload:      pushed.idle,
 			client:      client,
 			server:      s,
 			stream:      stream,
@@ -916,18 +922,26 @@ func (s *Server) handleQuery(
 		completed = true
 	case GetNextPayloadPart:
 		if continuation != nil && continuation.replay != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), s.Timeout)
-			defer cancel()
 			result := continuation.replay
 			if result.ready != nil {
-				select {
-				case <-result.ready:
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-s.closer:
-					return ErrServerStopped
+				timer := time.NewTimer(s.Timeout)
+				defer timer.Stop()
+			wait:
+				for {
+					select {
+					case <-result.ready:
+						break wait
+					case <-timer.C:
+						if !result.upload.extend(timer) {
+							return context.DeadlineExceeded
+						}
+					case <-s.closer:
+						return ErrServerStopped
+					}
 				}
 			}
+			ctx, cancel := context.WithTimeout(context.Background(), s.Timeout)
+			defer cancel()
 			if result.part == nil {
 				return errors.New("response part could not be read")
 			}
@@ -1122,6 +1136,7 @@ func (w *writerBuff) flush(payload []byte, forcePayload bool) error {
 		_, resumable := w.client.(*quicClient)
 		candidate := &payloadStream{
 			resumable: resumable,
+			upload:    w.upload,
 			Data:      w.stream,
 			ValidTill: time.Now().Add(w.server.Timeout),
 		}

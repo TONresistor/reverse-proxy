@@ -837,14 +837,36 @@ func TestResponseReplayCacheEvictsWithinBudget(t *testing.T) {
 		r.rememberPart(key, GetNextPayloadPart{MaxChunkSize: int32(size)}, stream, &PayloadPart{Data: make([]byte, size), IsLast: true}, time.Minute)
 		r.deleteIfSame(key, stream)
 	}
-	for _, k := range keys {
-		save(k, 1)
+	// Force all 16 large transfers into the same shard.
+	for _, k := range keys[:16] {
+		save(k, _ChunkSize)
 	}
-	if len(sh.recent) != 16 || sh.recent[0].key != keys[1] {
-		t.Fatalf("unexpected cached entries %d", len(sh.recent))
+	for _, k := range keys[:16] {
+		req := GetNextPayloadPart{MaxChunkSize: _ChunkSize}
+		claim, ok := r.claimContinuation(k, time.Now().Add(time.Second), req)
+		if !ok || claim == nil || claim.replay == nil || len(claim.replay.part.Data) != _ChunkSize {
+			t.Fatalf("missing replay %s", k)
+		}
+		<-r.replies
 	}
-	save(keys[0], 1<<20)
-	if len(sh.recent) != 1 || sh.recent[0].key != keys[0] {
-		t.Fatal("full-size part exceeded the shard payload budget")
+	save(keys[0], 1)
+	if r.cache.used != 15*_ChunkSize+1 {
+		t.Fatal("replacement charged twice")
+	}
+	for i := 0; i < replayBytes/_ChunkSize+1; i++ {
+		save(fmt.Sprintf("large-%d", i), _ChunkSize)
+	}
+	if r.cache.used != replayBytes || r.cache.byKey["large-0"] != nil || r.cache.byKey["large-1"] == nil {
+		t.Fatal("incorrect payload eviction")
+	}
+	for i := 0; i <= replayEntries; i++ {
+		save(fmt.Sprintf("small-%d", i), 1)
+	}
+	if r.cache.used != replayEntries || len(r.cache.byKey) != replayEntries || r.cache.byKey["small-0"] != nil {
+		t.Fatal("incorrect entry eviction")
+	}
+	r.drain()
+	if r.cache.used != 0 || r.cache.order.Len() != 0 || len(r.cache.byKey) != 0 {
+		t.Fatal("cache retained after drain")
 	}
 }

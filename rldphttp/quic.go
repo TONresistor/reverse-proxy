@@ -174,7 +174,7 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 	if err != nil {
 		return nil, err
 	}
-	var idle *uploadIdle
+	var idle, progress *uploadIdle
 	switch req := obj.(type) {
 	case PushPayloadPart:
 		ack, err := c.acceptUploadPart(ctx, req)
@@ -201,15 +201,27 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 			}()
 		}
 		obj = quicPushRequest{Request: req.Request, idle: idle}
-	case Request, GetNextPayloadPart:
+	case GetNextPayloadPart:
+		c.mx.Lock()
+		if upload := c.uploads[string(req.ID)]; upload != nil {
+			progress = upload.idle
+		}
+		c.mx.Unlock()
+	case Request:
 	default:
 		return nil, fmt.Errorf("unexpected QUIC HTTP query %T", obj)
 	}
 	// Uploads may continue after this stream returns early response headers.
 	// Only the HTTP handler can stop their idle timer after a successful reply.
 	var expired <-chan struct{}
+	var wait *time.Timer
+	var timeout <-chan time.Time
 	if idle != nil {
 		expired = idle.ctx.Done()
+	} else if progress != nil {
+		wait = time.NewTimer(c.queryTimeout)
+		defer wait.Stop()
+		timeout = wait.C
 	} else {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.queryTimeout)
@@ -248,15 +260,21 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 		return nil, err
 	}
 
-	select {
-	case <-expired:
-		return nil, context.DeadlineExceeded
-	case result := <-answer:
-		return result.data, result.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-c.done:
-		return nil, quic.ErrPeerClosed
+	for {
+		select {
+		case <-timeout:
+			if !progress.extend(wait) {
+				return nil, context.DeadlineExceeded
+			}
+		case <-expired:
+			return nil, context.DeadlineExceeded
+		case result := <-answer:
+			return result.data, result.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.done:
+			return nil, quic.ErrPeerClosed
+		}
 	}
 }
 
@@ -427,10 +445,12 @@ type quicPushRequest struct {
 }
 
 type uploadIdle struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	timer   *time.Timer
-	timeout time.Duration
+	mu          sync.Mutex
+	activeUntil time.Time
+	ctx         context.Context
+	cancel      context.CancelFunc
+	timer       *time.Timer
+	timeout     time.Duration
 }
 
 func newUploadIdle(timeout time.Duration) *uploadIdle {
@@ -443,6 +463,24 @@ func (i *uploadIdle) stop() {
 	i.cancel()
 }
 
+// The response can already be in flight when the origin reads the POST.
+// Extend pending reads only on real progress, never on polls or retries.
+func (i *uploadIdle) deadline() time.Time {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.activeUntil
+}
+
+func (i *uploadIdle) extend(timer *time.Timer) bool {
+	if i != nil {
+		if left := time.Until(i.deadline()); left > 0 {
+			timer.Reset(left)
+			return true
+		}
+	}
+	return false
+}
+
 type uploadBody struct {
 	io.ReadCloser
 	idle *uploadIdle
@@ -451,7 +489,10 @@ type uploadBody struct {
 func (b uploadBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
+		b.idle.mu.Lock()
+		b.idle.activeUntil = time.Now().Add(b.idle.timeout)
 		b.idle.timer.Reset(b.idle.timeout)
+		b.idle.mu.Unlock()
 	}
 	return n, err
 }

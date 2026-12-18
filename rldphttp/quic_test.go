@@ -823,6 +823,10 @@ func TestQUICUploadIdleTimeout(t *testing.T) {
 					err = fmt.Errorf("body %q", b)
 				}
 				received <- err
+				if mode == "early headers" {
+					_, _ = w.Write([]byte("finished"))
+					return
+				}
 				w.WriteHeader(http.StatusOK)
 			}))
 			defer srv.Stop()
@@ -856,9 +860,21 @@ func TestQUICUploadIdleTimeout(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
+			pulls := make(chan error, 2)
 			if mode == "early headers" {
 				if err := <-answer; err != nil {
 					t.Fatal(err)
+				}
+				// Wait on both the original continuation and a concurrent replay.
+				for range 2 {
+					go func() {
+						var part PayloadPart
+						err := client.DoQuery(ctx, 4096, GetNextPayloadPart{ID: req.ID, MaxChunkSize: 128}, &part)
+						if err == nil && (!part.IsLast || string(part.Data) != "finished") {
+							err = fmt.Errorf("incomplete response: %+v", part)
+						}
+						pulls <- err
+					}()
 				}
 			}
 			if mode == "stalled" {
@@ -887,8 +903,19 @@ func TestQUICUploadIdleTimeout(t *testing.T) {
 				if err := client.DoQuery(ctx, 1024, PushPayloadPart{ID: req.ID, Seqno: int32(i), Data: []byte(b), Last: i == len(parts)-1}, &ack); err != nil || !ack.Ready {
 					t.Fatalf("part %d: %+v %v", i, ack, err)
 				}
+				if mode == "early headers" && i == 3 {
+					if expired := srv.activeRequests.expired(time.Now()); len(expired) != 0 {
+						t.Fatal("active response expired")
+					}
+				}
 			}
-			if mode != "early headers" {
+			if mode == "early headers" {
+				for range 2 {
+					if err := <-pulls; err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
 				if err := <-answer; err != nil {
 					t.Fatal(err)
 				}

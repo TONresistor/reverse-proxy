@@ -8,6 +8,7 @@ import (
 )
 
 type payloadStream struct {
+	upload    *uploadIdle
 	nextSeqno int32
 	resumable bool
 	pending   atomic.Pointer[payloadContinuation]
@@ -26,8 +27,9 @@ type payloadStream struct {
 // A duplicate on the recovery path can wait for an origin read already in
 // progress. The producer closes ready only after releasing its sequence claim.
 type partResult struct {
-	ready chan struct{}
-	part  *PayloadPart
+	upload *uploadIdle
+	ready  chan struct{}
+	part   *PayloadPart
 }
 
 type payloadContinuation struct {
