@@ -790,3 +790,117 @@ func TestQUICRejectsWrappingPort(t *testing.T) {
 		t.Fatal("wrapping QUIC port was accepted")
 	}
 }
+
+func TestQUICUploadIdleTimeout(t *testing.T) {
+	for _, mode := range []string{"progress", "early headers", "slow reader", "stalled"} {
+		t.Run(mode, func(t *testing.T) {
+			const idle = 300 * time.Millisecond
+			started := make(chan struct{})
+			received := make(chan error, 1)
+			srv := NewServer(nil, nil, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if mode == "early headers" {
+					w.(http.Flusher).Flush()
+				}
+				close(started)
+				if mode == "slow reader" {
+					buf := make([]byte, 5)
+					for i := range buf {
+						time.Sleep(idle / 3)
+						if _, err := io.ReadFull(r.Body, buf[i:i+1]); err != nil {
+							received <- err
+							return
+						}
+					}
+					if string(buf) != "abcde" {
+						received <- fmt.Errorf("body %q", buf)
+						return
+					}
+					received <- nil
+					return
+				}
+				b, err := io.ReadAll(r.Body)
+				if err == nil && string(b) != "abcde" {
+					err = fmt.Errorf("body %q", b)
+				}
+				received <- err
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Stop()
+			srv.Timeout = idle
+			server, addr := startQUICGateway(t)
+			server.SetConnectionHandler(func(peer *quic.Peer) error {
+				c := newQUICClient(peer, idle)
+				c.SetOnQuery(srv.handle(c, "test", peer.RemoteAddr()))
+				return nil
+			})
+			gate, _ := startQUICGateway(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			peer, err := gate.DialDefault(ctx, server.PublicKey(), addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := newQUICClient(peer, time.Second)
+			req := Request{ID: make([]byte, 32), Method: "POST", URL: "http://test.ton/", Version: "HTTP/1.1", Headers: []Header{{Name: "Content-Length", Value: "5"}}}
+			answer := make(chan error, 1)
+			go func() {
+				var res Response
+				err := client.DoQuery(ctx, 4096, PushRequest{Request: req}, &res)
+				if err == nil && res.StatusCode != 200 {
+					err = fmt.Errorf("status %d", res.StatusCode)
+				}
+				answer <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if mode == "early headers" {
+				if err := <-answer; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "stalled" {
+				if err := <-answer; err == nil || ctx.Err() != nil {
+					t.Fatalf("expected idle expiration, got %v", err)
+				}
+				select {
+				case err := <-received:
+					if err == nil {
+						t.Fatal("idle upload ended normally")
+					}
+				case <-ctx.Done():
+					t.Fatal("body reader still blocked")
+				}
+				return
+			}
+			parts := []string{"a", "b", "c", "d", "e"}
+			if mode == "slow reader" {
+				parts = []string{"abcde"}
+			}
+			for i, b := range parts {
+				if mode != "slow reader" {
+					time.Sleep(idle / 3)
+				}
+				var ack UploadAck
+				if err := client.DoQuery(ctx, 1024, PushPayloadPart{ID: req.ID, Seqno: int32(i), Data: []byte(b), Last: i == len(parts)-1}, &ack); err != nil || !ack.Ready {
+					t.Fatalf("part %d: %+v %v", i, ack, err)
+				}
+			}
+			if mode != "early headers" {
+				if err := <-answer; err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case err := <-received:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		})
+	}
+}

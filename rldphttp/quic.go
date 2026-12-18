@@ -170,12 +170,11 @@ func (c *quicClient) DoQuery(ctx context.Context, maxAnswerSize uint64, query, r
 }
 
 func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, err error) {
-	ctx, cancel := context.WithTimeout(ctx, c.queryTimeout)
-	defer cancel()
 	obj, err := parseQUICHTTP(data)
 	if err != nil {
 		return nil, err
 	}
+	var idle *uploadIdle
 	switch req := obj.(type) {
 	case PushPayloadPart:
 		ack, err := c.acceptUploadPart(ctx, req)
@@ -194,11 +193,27 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 					Reason: http.StatusText(http.StatusServiceUnavailable), NoPayload: true,
 				}, true)
 			}
+			idle = newUploadIdle(c.queryTimeout)
+			defer func() {
+				if err != nil {
+					idle.stop()
+				}
+			}()
 		}
-		obj = quicPushRequest{Request: req.Request}
+		obj = quicPushRequest{Request: req.Request, idle: idle}
 	case Request, GetNextPayloadPart:
 	default:
 		return nil, fmt.Errorf("unexpected QUIC HTTP query %T", obj)
+	}
+	// Uploads may continue after this stream returns early response headers.
+	// Only the HTTP handler can stop their idle timer after a successful reply.
+	var expired <-chan struct{}
+	if idle != nil {
+		expired = idle.ctx.Done()
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.queryTimeout)
+		defer cancel()
 	}
 	id := make([]byte, 32)
 	if _, err = rand.Read(id); err != nil {
@@ -224,13 +239,18 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 	}()
 
 	// IDs are local to this stream. QUIC carries no RLDP transfer ID.
-	deadline, _ := ctx.Deadline()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(c.queryTimeout)
+	}
 	if err = handler(nil, &rldp.Query{ID: id, MaxAnswerSize: quic.DefaultMaxObjectSize, Timeout: uint32(deadline.Unix()), Data: obj}); err != nil {
 		c.failQuery(id, err)
 		return nil, err
 	}
 
 	select {
+	case <-expired:
+		return nil, context.DeadlineExceeded
 	case result := <-answer:
 		return result.data, result.err
 	case <-ctx.Done():
@@ -401,17 +421,55 @@ func (s *Server) startQUICWithListener(listenAddr string, listen func(string, st
 	return nil
 }
 
-type quicPushRequest struct{ Request }
+type quicPushRequest struct {
+	Request
+	idle *uploadIdle
+}
+
+type uploadIdle struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func newUploadIdle(timeout time.Duration) *uploadIdle {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &uploadIdle{ctx: ctx, cancel: cancel, timer: time.AfterFunc(timeout, cancel), timeout: timeout}
+}
+
+func (i *uploadIdle) stop() {
+	i.timer.Stop()
+	i.cancel()
+}
+
+type uploadBody struct {
+	io.ReadCloser
+	idle *uploadIdle
+}
+
+func (b uploadBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.idle.timer.Reset(b.idle.timeout)
+	}
+	return n, err
+}
 
 // Uploads belong to the authenticated QUIC peer handling their request.
 type quicUpload struct {
 	writer *io.PipeWriter
+	idle   *uploadIdle
 	mx     sync.Mutex
 	next   int32
 	ended  bool
 }
 
-func (c *quicClient) startUpload(ctx context.Context, id []byte) (*io.PipeReader, func(), error) {
+func (c *quicClient) startUpload(ctx context.Context, id []byte) (io.ReadCloser, func(), error) {
+	return c.registerUpload(ctx, id, nil)
+}
+
+func (c *quicClient) registerUpload(ctx context.Context, id []byte, idle *uploadIdle) (io.ReadCloser, func(), error) {
 	key := string(id)
 	c.mx.Lock()
 	if c.closed || c.uploads[key] != nil {
@@ -419,7 +477,7 @@ func (c *quicClient) startUpload(ctx context.Context, id []byte) (*io.PipeReader
 		return nil, nil, fmt.Errorf("cannot register QUIC upload")
 	}
 	reader, writer := io.Pipe()
-	upload := &quicUpload{writer: writer}
+	upload := &quicUpload{writer: writer, idle: idle}
 	if c.uploads == nil {
 		c.uploads = make(map[string]*quicUpload)
 	}
@@ -434,7 +492,11 @@ func (c *quicClient) startUpload(ctx context.Context, id []byte) (*io.PipeReader
 		_ = writer.Close()
 	})
 	stop := context.AfterFunc(ctx, remove)
-	return reader, func() {
+	var body io.ReadCloser = reader
+	if idle != nil {
+		body = uploadBody{ReadCloser: reader, idle: idle}
+	}
+	return body, func() {
 		stop()
 		remove()
 	}, nil
@@ -461,6 +523,13 @@ func (c *quicClient) acceptUploadPart(ctx context.Context, part PushPayloadPart)
 	defer upload.mx.Unlock()
 	if upload.ended || upload.next != part.Seqno {
 		return UploadAck{}, fmt.Errorf("unexpected QUIC upload sequence %d", part.Seqno)
+	}
+	// HTTP reads reset the shared idle timer, even within a single part.
+	// CONNECT retains its independent per-part deadline.
+	if upload.idle == nil && c.queryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.queryTimeout)
+		defer cancel()
 	}
 	stop := context.AfterFunc(ctx, func() { _ = upload.writer.CloseWithError(ctx.Err()) })
 	defer stop()

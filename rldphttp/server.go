@@ -802,6 +802,9 @@ func (s *Server) handleQuery(
 	pushed, pushUpload := query.Data.(quicPushRequest)
 	if pushUpload {
 		query.Data = pushed.Request
+		if pushed.idle != nil {
+			defer pushed.idle.timer.Stop()
+		}
 	}
 	switch req := query.Data.(type) {
 	case Request:
@@ -826,19 +829,18 @@ func (s *Server) handleQuery(
 		headers.Set("X-Adnl-Ip", netAddr.IP.String())
 		headers.Set("X-Adnl-Id", adnlId)
 
-		ctx, cancel := context.WithTimeout(context.Background(), s.Timeout)
-		defer cancel()
-
 		var reqBody io.ReadCloser
 		hasBody := len(headers["Content-Length"]) > 0 || len(headers["Transfer-Encoding"]) > 0
 		if pushUpload && hasBody {
-			upload, closeUpload, err := client.(*quicClient).startUpload(ctx, req.ID)
+			upload, closeUpload, err := client.(*quicClient).registerUpload(pushed.idle.ctx, req.ID, pushed.idle)
 			if err != nil {
 				return err
 			}
 			defer closeUpload()
 			reqBody = upload
 		} else if hasBody {
+			ctx, cancel := context.WithTimeout(context.Background(), s.Timeout)
+			defer cancel()
 			body := newDataStreamer()
 			reqBody = body
 			go func() {
