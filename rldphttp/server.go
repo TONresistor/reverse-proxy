@@ -53,6 +53,7 @@ type Server struct {
 }
 
 type writerBuff struct {
+	head   bool
 	upload *uploadIdle
 	client RLDP
 
@@ -876,6 +877,7 @@ func (s *Server) handleQuery(
 		stream := newDataStreamer()
 
 		wb := &writerBuff{
+			head:        req.Method == http.MethodHead,
 			upload:      pushed.idle,
 			client:      client,
 			server:      s,
@@ -1031,6 +1033,9 @@ func (r *respWriter) Header() http.Header {
 }
 
 func (r *respWriter) Write(bytes []byte) (int, error) {
+	if r.wb.head {
+		return len(bytes), nil
+	}
 	return r.writer.Write(bytes)
 }
 
@@ -1100,16 +1105,18 @@ func (w *writerBuff) flush(payload []byte, forcePayload bool) error {
 		return nil
 	}
 	w.headerSent = true
-	hasPayload := forcePayload || len(payload) > 0
+	// HEAD carries the representation length supplied by the origin, even
+	// when the handler flushes headers before it returns.
+	hasPayload := !w.head && (forcePayload || len(payload) > 0)
 
-	if w.handled {
+	if !w.head && w.handled {
 		// if it is first and last write - we can define content length
 		if !hasPayload && w.resp.headers.Get("Content-Length") == "" {
 			w.resp.headers.Set("Content-Length", "0")
 		} else if !strings.Contains(strings.ToLower(w.resp.headers.Get("Transfer-Encoding")), "chunked") {
 			w.resp.headers.Set("Content-Length", fmt.Sprint(len(payload)))
 		}
-	} else {
+	} else if !w.head {
 		if w.resp.headers.Get("Content-Length") == "" && w.resp.headers.Get("Transfer-Encoding") == "" {
 			// if it is not last write (flush inside handler), we use chunked transfer
 			w.resp.headers.Set("Transfer-Encoding", "chunked")

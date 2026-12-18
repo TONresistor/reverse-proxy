@@ -817,3 +817,28 @@ func TestHandleGetPartSendAnswerErrorCleansActiveRequest(t *testing.T) {
 
 var _ RLDP = (*mockRLDP)(nil)
 var _ http.Flusher = (*respWriter)(nil)
+
+func TestHeadPreservesOriginLength(t *testing.T) {
+	for _, length := range []string{"7079", "0", ""} {
+		for _, flush := range []bool{false, true} {
+			rw, wb, rl := newTestRespWriter(nil)
+			wb.head = true
+			if length != "" {
+				rw.Header().Set("Content-Length", length)
+			}
+			if flush {
+				rw.Flush()
+			}
+			if n, err := rw.Write([]byte("unused")); n != 6 || err != nil {
+				t.Fatalf("write %d: %v", n, err)
+			}
+			if err := finishWriter(rw, wb); err != nil {
+				t.Fatal(err)
+			}
+			res := rl.response(t, 0)
+			if !res.NoPayload || responseHeader(res, "Content-Length") != length || activeRequestCount(wb.server) != 0 {
+				t.Fatalf("length=%q flush=%t: %+v", length, flush, res)
+			}
+		}
+	}
+}
