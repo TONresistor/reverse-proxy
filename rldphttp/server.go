@@ -33,13 +33,11 @@ type Server struct {
 
 	key            ed25519.PrivateKey
 	handler        http.Handler
-	rldpInfos      map[string]*rldpInfo
 	activeRequests *activeRequestRegistry
 	adnlServer     *adnl.Gateway
 	tunneledQUIC   bool
 	quicServer     *quic.Gateway
 	quicConn       net.PacketConn
-	externalIp     net.IP
 	dispatcher     *requestDispatcher
 
 	closer chan bool
@@ -496,7 +494,6 @@ func newServer(
 		key:            key,
 		dht:            dht,
 		handler:        handler,
-		rldpInfos:      map[string]*rldpInfo{},
 		activeRequests: newActiveRequestRegistry(),
 		dispatcher:     newRequestDispatcher(maxConcurrentRequests),
 		closer:         make(chan bool, 1),
@@ -582,7 +579,7 @@ func (s *Server) listenAndServe(listenAddr string, enableQUIC bool) error {
 			return fmt.Errorf("unexpected query type %s", reflect.TypeOf(query.Data))
 		})
 
-		rl := newRLDP(client, true)
+		rl := rldp.NewClientV2(client)
 		rl.SetOnQuery(s.handle(rl, adnlAddr, client.RemoteAddr()))
 		return nil
 	})

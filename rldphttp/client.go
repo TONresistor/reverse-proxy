@@ -11,7 +11,6 @@ import (
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton/dns"
 	"io"
-	"sync"
 	"time"
 )
 
@@ -49,34 +48,6 @@ type ADNL interface {
 	Answer(ctx context.Context, queryID []byte, result tl.Serializable) error
 	GetCloserCtx() context.Context
 	Close()
-}
-
-var newRLDP = func(a ADNL, v2 bool) RLDP {
-	if v2 {
-		return rldp.NewClientV2(a)
-	}
-	return rldp.NewClient(a)
-}
-
-type rldpInfo struct {
-	mx             sync.RWMutex
-	ActiveClient   RLDP
-	ClientLastUsed time.Time
-
-	ID   ed25519.PublicKey
-	Addr string
-
-	Resolved bool
-}
-
-func (r *rldpInfo) destroyClient(rl RLDP) {
-	rl.Close()
-
-	r.mx.Lock()
-	if r.ActiveClient == rl {
-		r.ActiveClient = nil
-	}
-	r.mx.Unlock()
 }
 
 func handleGetPart(req GetNextPayloadPart, stream *payloadStream) (*PayloadPart, error) {
