@@ -2,6 +2,7 @@ package rldphttp
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"testing/iotest"
 
@@ -868,5 +869,57 @@ func TestResponseReplayCacheEvictsWithinBudget(t *testing.T) {
 	r.drain()
 	if r.cache.used != 0 || r.cache.order.Len() != 0 || len(r.cache.byKey) != 0 {
 		t.Fatal("cache retained after drain")
+	}
+}
+
+func TestShutdownDrainsActiveResponses(t *testing.T) {
+	srv := newAsyncTestServer(t, 2, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	defer srv.Stop()
+	client := &mockRLDP{}
+	callback := srv.handle(client, "peer", "127.0.0.1:1001")
+	id := bytes.Repeat([]byte{1}, 32)
+	if err := callback(nil, asyncRequestQuery(id)); err != nil {
+		t.Fatal(err)
+	}
+	waitForAsyncCondition(t, "response headers", func() bool { return client.answerCount() == 1 })
+	ctx, cancel := context.WithTimeout(context.Background(), asyncTestTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Shutdown(ctx) }()
+	waitForAsyncCondition(t, "admission closed", func() bool {
+		srv.dispatcher.mx.Lock()
+		defer srv.dispatcher.mx.Unlock()
+		return srv.dispatcher.drained != nil
+	})
+	if err := callback(nil, asyncRequestQuery(bytes.Repeat([]byte{2}, 32))); !errors.Is(err, ErrServerStopped) {
+		t.Fatalf("new request: %v", err)
+	}
+	if err := callback(nil, asyncGetPartQuery(id)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if client.answerCount() != 2 || dispatcherActive(srv.dispatcher) != 0 {
+		t.Fatal("did not drain the last fragment")
+	}
+	if err := callback(nil, asyncGetPartQuery(id)); !errors.Is(err, ErrServerStopped) {
+		t.Fatal("accepted continuation after shutdown")
+	}
+}
+
+func TestShutdownForcesStopOnCancellation(t *testing.T) {
+	srv := newAsyncTestServer(t, 1, http.NotFoundHandler())
+	if err := srv.dispatcher.acquire(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.dispatcher.release()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := srv.Shutdown(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := srv.dispatcher.checkRunning(); !errors.Is(err, ErrServerStopped) {
+		t.Fatal("still accepting requests")
 	}
 }

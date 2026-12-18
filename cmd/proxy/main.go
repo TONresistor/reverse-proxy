@@ -165,6 +165,7 @@ func main() {
 	}
 
 	client := liteclient.NewConnectionPool()
+	defer client.Stop()
 
 	closerCtx, stop := context.WithCancel(context.Background())
 	defer stop()
@@ -178,6 +179,7 @@ func main() {
 	}
 
 	tunnelCtx, tunnelStop := context.WithCancel(context.Background())
+	defer tunnelStop()
 
 	port := cfg.Port
 	ip := net.ParseIP(cfg.ExternalIP)
@@ -358,26 +360,43 @@ func main() {
 		setupDomain(client, *FlagDomain, s.Address())
 	}
 
+	stopChan := make(chan os.Signal, 1)
+	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(stopChan)
+	served := make(chan error, 1)
 	go func() {
 		log.Info().Str("address", addr+".adnl").
 			Int("max_concurrent_requests", *FlagMaxConcurrentRequests).
 			Msg("Starting server")
-		if err = s.ListenAndServe(fmt.Sprintf("%s:%d", cfg.ListenIP, cfg.Port)); err != nil {
-			log.Fatal().Err(err).Msg("Failed to listen and serve")
-		}
+		served <- s.ListenAndServe(fmt.Sprintf("%s:%d", cfg.ListenIP, cfg.Port))
 	}()
 
-	stopChan := make(chan os.Signal, 1)
-	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
-
-	<-stopChan
-
+	select {
+	case err := <-served:
+		if err != nil {
+			log.Fatal().Err(err).Msg("Failed to listen and serve")
+		}
+		return
+	case <-stopChan:
+		log.Info().Msg("Received stop signal, shutting down...")
+	case <-tunnelCtx.Done():
+		log.Warn().Msg("Tunnel stopped, shutting down...")
+	}
+	shutdown, finish := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := s.Shutdown(shutdown); err != nil {
+		log.Warn().Err(err).Msg("Reverse proxy shutdown")
+	}
+	finish()
+	if err := <-served; err != nil {
+		log.Error().Err(err).Msg("Reverse proxy stopped with an error")
+	}
 	stop()
-
-	log.Info().Msg("Received stop signal, shutting down...")
 	if *EnableTunnel {
-		log.Info().Msg("Stopping tunnel...")
-		<-tunnelCtx.Done()
+		select {
+		case <-tunnelCtx.Done():
+		case <-time.After(10 * time.Second):
+			log.Warn().Msg("Tunnel did not stop within timeout")
+		}
 	}
 
 	log.Info().Msg("Server stopped")

@@ -931,3 +931,64 @@ func TestQUICUploadIdleTimeout(t *testing.T) {
 		})
 	}
 }
+
+// Pace full packets so the last part takes longer than the FIN grace window.
+type pacedQUICConn struct{ net.PacketConn }
+
+func (c pacedQUICConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if len(b) > 800 {
+		time.Sleep(time.Duration(len(b)) * time.Second / 500000)
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+func TestShutdownDeliversFinalQUICPart(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	payload := bytes.Repeat([]byte("q"), 900<<10)
+	srv := NewServer(key, nil, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	srv.QUICPacketConn = pacedQUICConn{socket}
+	defer srv.Stop()
+	if err := srv.startQUIC(""); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), asyncTestTimeout)
+	defer cancel()
+	gate, _ := startQUICGateway(t)
+	peer, err := gate.DialDefault(ctx, pub, socket.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newQUICClient(peer, time.Second)
+	req := Request{ID: make([]byte, 32), Method: "GET", URL: "http://test.ton/", Version: "HTTP/1.1"}
+	var resp Response
+	if err := client.DoQuery(ctx, 4096, req, &resp); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Shutdown(ctx) }()
+	waitForAsyncCondition(t, "shutdown started", func() bool {
+		srv.dispatcher.mx.Lock()
+		defer srv.dispatcher.mx.Unlock()
+		return srv.dispatcher.drained != nil
+	})
+	var part PayloadPart
+	if err := client.DoQuery(ctx, 2<<20, GetNextPayloadPart{ID: req.ID, MaxChunkSize: 1 << 20}, &part); err != nil {
+		t.Fatal(err)
+	}
+	if !part.IsLast || !bytes.Equal(part.Data, payload) {
+		t.Fatalf("last=%v, got %d of %d bytes", part.IsLast, len(part.Data), len(payload))
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

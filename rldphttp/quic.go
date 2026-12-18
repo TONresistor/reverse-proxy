@@ -38,12 +38,17 @@ type quicClient struct {
 	mx           sync.Mutex
 	onQuery      func([]byte, *rldp.Query) error
 	onDisconnect func()
-	pending      map[string]chan quicResult
+	pending      map[string]pendingQuery
 	uploads      map[string]*quicUpload
 	uploadSlots  chan struct{}
 	queryTimeout time.Duration
 	closed       bool
 	done         chan struct{}
+}
+
+type pendingQuery struct {
+	stream context.Context
+	answer chan quicResult
 }
 
 type quicResult struct {
@@ -54,7 +59,7 @@ type quicResult struct {
 var _ RLDP = (*quicClient)(nil)
 
 func newQUICClient(peer *quic.Peer, timeout time.Duration) *quicClient {
-	c := &quicClient{peer: peer, pending: make(map[string]chan quicResult), done: make(chan struct{}), queryTimeout: timeout, uploadSlots: make(chan struct{}, quicUploadLimit)}
+	c := &quicClient{peer: peer, pending: make(map[string]pendingQuery), done: make(chan struct{}), queryTimeout: timeout, uploadSlots: make(chan struct{}, quicUploadLimit)}
 	peer.SetQueryHandler(c.handleQuery)
 	peer.SetDisconnectHandler(func(*quic.Peer) { c.disconnect() })
 	return c
@@ -211,6 +216,7 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 	default:
 		return nil, fmt.Errorf("unexpected QUIC HTTP query %T", obj)
 	}
+	streamCtx := ctx
 	// Uploads may continue after this stream returns early response headers.
 	// Only the HTTP handler can stop their idle timer after a successful reply.
 	var expired <-chan struct{}
@@ -238,7 +244,7 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 		return nil, fmt.Errorf("QUIC HTTP query handler is unavailable")
 	}
 	handler := c.onQuery
-	c.pending[string(id)] = answer
+	c.pending[string(id)] = pendingQuery{stream: streamCtx, answer: answer}
 	c.mx.Unlock()
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -278,6 +284,18 @@ func (c *quicClient) handleQuery(ctx context.Context, data []byte) (_ []byte, er
 	}
 }
 
+// The SDK writes the answer after handleQuery returns. Its original stream
+// context ends when the write side closes or is reset, whereas the query
+// timeout context is canceled as soon as we hand off the answer.
+func (c *quicClient) retainFinalWrite(id []byte, lease *requestLease) {
+	c.mx.Lock()
+	pending, ok := c.pending[string(id)]
+	c.mx.Unlock()
+	if ok && lease.retainForResponse() {
+		context.AfterFunc(pending.stream, lease.release)
+	}
+}
+
 func (c *quicClient) SendAnswer(ctx context.Context, maxAnswerSize uint64, _ uint32, queryId, _ []byte, answer tl.Serializable) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -298,12 +316,12 @@ func (c *quicClient) SendAnswer(ctx context.Context, maxAnswerSize uint64, _ uin
 	}
 	c.mx.Lock()
 	defer c.mx.Unlock()
-	pending := c.pending[string(queryId)]
-	if pending == nil {
+	pending, ok := c.pending[string(queryId)]
+	if !ok {
 		return fmt.Errorf("unknown QUIC HTTP query id")
 	}
 	select {
-	case pending <- quicResult{data: data}:
+	case pending.answer <- quicResult{data: data}:
 		delete(c.pending, string(queryId))
 		return nil
 	default:
@@ -315,8 +333,8 @@ func (c *quicClient) SendAnswer(ctx context.Context, maxAnswerSize uint64, _ uin
 func (c *quicClient) failQuery(id []byte, err error) {
 	c.mx.Lock()
 	defer c.mx.Unlock()
-	if pending := c.pending[string(id)]; pending != nil {
-		pending <- quicResult{err: err}
+	if pending, ok := c.pending[string(id)]; ok {
+		pending.answer <- quicResult{err: err}
 		delete(c.pending, string(id))
 	}
 }

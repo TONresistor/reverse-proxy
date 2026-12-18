@@ -94,10 +94,12 @@ var (
 )
 
 type requestDispatcher struct {
-	mx      sync.Mutex
-	active  int
-	limit   int
-	stopped bool
+	mx          sync.Mutex
+	active      int
+	limit       int
+	stopped     bool
+	drained     chan struct{}
+	lastRelease time.Time
 }
 
 type requestLease struct {
@@ -114,7 +116,7 @@ func (d *requestDispatcher) acquire() error {
 	d.mx.Lock()
 	defer d.mx.Unlock()
 
-	if d.stopped {
+	if d.stopped || d.drained != nil {
 		return ErrServerStopped
 	}
 	if d.active >= d.limit {
@@ -137,7 +139,27 @@ func (d *requestDispatcher) checkRunning() error {
 func (d *requestDispatcher) release() {
 	d.mx.Lock()
 	d.active--
+	if d.active == 0 {
+		d.lastRelease = time.Now()
+		if d.drained != nil {
+			close(d.drained)
+		}
+	}
 	d.mx.Unlock()
+}
+
+// Stop admitting new requests while allowing payload continuations to
+// finish the requests that already hold a lease.
+func (d *requestDispatcher) drain() <-chan struct{} {
+	d.mx.Lock()
+	defer d.mx.Unlock()
+	if d.drained == nil {
+		d.drained = make(chan struct{})
+		if d.active == 0 {
+			close(d.drained)
+		}
+	}
+	return d.drained
 }
 
 func (d *requestDispatcher) stop() {
@@ -153,10 +175,14 @@ func newRequestLease(dispatcher *requestDispatcher) *requestLease {
 	}
 }
 
-func (l *requestLease) retainForResponse() {
+func (l *requestLease) retainForResponse() bool {
 	l.mx.Lock()
+	defer l.mx.Unlock()
+	if l.references == 0 {
+		return false
+	}
 	l.references++
-	l.mx.Unlock()
+	return true
 }
 
 func (l *requestLease) release() {
@@ -611,6 +637,29 @@ func (s *Server) updateDHT(ctx context.Context) error {
 	return nil
 }
 
+func (s *Server) Shutdown(ctx context.Context) error {
+	select {
+	case <-s.dispatcher.drain():
+		// The last QUIC write has closed, but the FIN may still be queued.
+		// Keep the remaining send window within the caller's deadline.
+		s.dispatcher.mx.Lock()
+		remaining := time.Until(s.dispatcher.lastRelease.Add(time.Second))
+		s.dispatcher.mx.Unlock()
+		if remaining > 0 {
+			select {
+			case <-time.After(remaining):
+			case <-s.closer:
+			case <-ctx.Done():
+				return errors.Join(ctx.Err(), s.Stop())
+			}
+		}
+	case <-s.closer:
+	case <-ctx.Done():
+		return errors.Join(ctx.Err(), s.Stop())
+	}
+	return s.Stop()
+}
+
 func (s *Server) Stop() (err error) {
 	s.mx.Lock()
 	defer s.mx.Unlock()
@@ -979,6 +1028,9 @@ func (s *Server) handleQuery(
 			// The next part can arrive as soon as SendAnswer publishes this one.
 			// The worker's deferred release must not clear that newer admission.
 			continuation.release()
+		}
+		if peer, ok := client.(*quicClient); ok && part.IsLast && stream.lease != nil {
+			peer.retainFinalWrite(query.ID, stream.lease)
 		}
 		err = client.SendAnswer(ctx, query.MaxAnswerSize, query.Timeout, query.ID, transferId, part)
 		cancel()
