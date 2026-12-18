@@ -66,7 +66,7 @@ var EnableTunnel = flag.Bool("enable-tunnel", false, "enable tunnel mode, to hos
 var FlagMaxConcurrentRequests = flag.Int(
 	"max-concurrent-requests",
 	rldphttp.DefaultMaxConcurrentRequests,
-	"maximum number of concurrent RLDP HTTP requests across all peers",
+	"maximum number of concurrent TON HTTP requests across all peers",
 )
 
 var GitCommit = "dev"
@@ -341,7 +341,7 @@ func main() {
 		*FlagMaxConcurrentRequests,
 	)
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to configure RLDP HTTP server")
+		log.Fatal().Err(err).Msg("Failed to configure TON HTTP server")
 	}
 
 	s.EnableQUIC = *FlagQUIC

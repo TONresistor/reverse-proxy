@@ -85,10 +85,10 @@ const (
 
 var (
 	// ErrTooManyConcurrentRequests is returned without blocking when the server-wide limit is full.
-	ErrTooManyConcurrentRequests = errors.New("too many concurrent RLDP HTTP requests")
+	ErrTooManyConcurrentRequests = errors.New("too many concurrent TON HTTP requests")
 	// ErrServerStopped is returned when a query arrives after Server.Stop.
-	ErrServerStopped                 = errors.New("RLDP HTTP server is stopped")
-	errPayloadContinuationInProgress = errors.New("RLDP HTTP payload continuation is already in progress")
+	ErrServerStopped                 = errors.New("TON HTTP server is stopped")
+	errPayloadContinuationInProgress = errors.New("TON HTTP payload continuation is already in progress")
 )
 
 type requestDispatcher struct {
@@ -758,12 +758,12 @@ func (s *Server) handle(client RLDP, adnlId, addr string) func(transferId []byte
 
 	return func(transferId []byte, query *rldp.Query) error {
 		if query == nil {
-			return errors.New("nil RLDP HTTP query")
+			return errors.New("nil TON HTTP query")
 		}
 
 		dispatcher := s.dispatcher
 		if dispatcher == nil {
-			return errors.New("RLDP HTTP request dispatcher is not initialized")
+			return errors.New("TON HTTP request dispatcher is not initialized")
 		}
 
 		var lease *requestLease
@@ -827,7 +827,7 @@ func (s *Server) runQuery(
 		}
 		if recovered := recover(); recovered != nil {
 			queryErr = fmt.Errorf("panic while handling HTTP query: %v", recovered)
-			Logger("panic while handling RLDP HTTP query: ", recovered, "\n", string(debug.Stack()))
+			Logger("panic while handling TON HTTP query: ", recovered, "\n", string(debug.Stack()))
 		}
 		if queryErr != nil && query != nil {
 			if pending, ok := client.(interface{ failQuery([]byte, error) }); ok {
@@ -838,7 +838,7 @@ func (s *Server) runQuery(
 
 	queryErr = s.handleQuery(lease, continuation, client, adnlId, netAddr, transferId, query)
 	if queryErr != nil {
-		Logger("failed to handle RLDP HTTP query: ", queryErr)
+		Logger("failed to handle TON HTTP query: ", queryErr)
 	}
 }
 
@@ -860,19 +860,24 @@ func (s *Server) handleQuery(
 	}
 	switch req := query.Data.(type) {
 	case Request:
+		transport := "rldp2"
+		if _, ok := client.(*quicClient); ok {
+			transport = "quic"
+		}
+		zerologlog.Debug().Str("transport", transport).Str("method", req.Method).Msg("Received TON HTTP request")
 		if req.Method == http.MethodConnect {
 			return s.handleConnect(lease, client, transferId, query, req, adnlId, pushUpload)
 		}
 		uri, err := url.Parse(req.URL)
 		if err != nil {
-			Logger("bad HTTP request over RLDP: failed to parse url", req.URL, err)
+			Logger("bad TON HTTP request: failed to parse url", req.URL, err)
 			return sendHTTPErrorResponse(client, query, transferId, req.Version, http.StatusBadRequest)
 		}
 		uri.Scheme = "http"
 
 		headers, host, contentLen, err := parseRequestHeaders(req.Headers)
 		if err != nil {
-			Logger("bad HTTP request over RLDP:", err)
+			Logger("bad TON HTTP request:", err)
 			return sendHTTPErrorResponse(client, query, transferId, req.Version, http.StatusBadRequest)
 		}
 		if host != "" {
